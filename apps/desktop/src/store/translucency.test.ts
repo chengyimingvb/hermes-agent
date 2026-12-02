@@ -573,3 +573,79 @@ describe('v1 → v2 migration', () => {
     expect(fresh.$translucency.get().intensity).toBe(8)
   })
 })
+
+// The store is imported before React paints, so on a cold launch the first
+// resolved state lands while the rail does not exist — and a launch that keeps
+// its persisted appearance and its saved window bounds moves nothing
+// afterwards. Without acquiring the rail on mount, the seam stayed at 0px for
+// the whole session: sidebar-scope glass painted as fully opaque chrome.
+describe('sidebar glass seam', () => {
+  const seam = () => document.documentElement.style.getPropertyValue('--glass-rail-edge')
+
+  const mountRail = (right: number): HTMLElement => {
+    const rail = document.createElement('div')
+
+    rail.dataset.slot = 'sidebar'
+    rail.getBoundingClientRect = () => ({ right, left: 0, top: 0, bottom: 600, width: right, height: 600 }) as DOMRect
+    document.body.append(rail)
+
+    return rail
+  }
+
+  // MutationObserver delivery is a microtask; give the patch one macrotask.
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0))
+
+  afterEach(() => {
+    document.querySelectorAll('[data-slot="sidebar"]').forEach(rail => rail.remove())
+    setTranslucency(0)
+    document.body.innerHTML = ''
+  })
+
+  it('measures the rail that mounts after the store resolved', async () => {
+    setTranslucency(30)
+    setTranslucencyScope('sidebar')
+    setTranslucencyMode('glass')
+
+    expect(seam()).toBe('0px')
+
+    mountRail(264)
+    await settle()
+
+    expect(seam()).toBe('264px')
+  })
+
+  it('follows a rail that is replaced and drops the seam when it unmounts', async () => {
+    setTranslucency(30)
+    setTranslucencyScope('sidebar')
+    setTranslucencyMode('glass')
+
+    const first = mountRail(264)
+    await settle()
+    expect(seam()).toBe('264px')
+
+    first.remove()
+    await settle()
+    expect(seam()).toBe('0px')
+
+    mountRail(312)
+    await settle()
+    expect(seam()).toBe('312px')
+  })
+
+  it('leaves the seam alone once glass is off', async () => {
+    setTranslucency(30)
+    setTranslucencyScope('sidebar')
+    setTranslucencyMode('glass')
+
+    mountRail(264)
+    await settle()
+    expect(seam()).toBe('264px')
+
+    setTranslucency(0)
+    expect(seam()).toBe('')
+
+    mountRail(400)
+    await settle()
+    expect(seam()).toBe('')
+  })
+})

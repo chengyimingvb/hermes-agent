@@ -193,12 +193,26 @@ export const isChatWindow = (search = typeof window === 'undefined' ? '' : windo
    it — the Finder shape). The rail is an in-flow div whose WIDTH animates
    (components/ui/sidebar.tsx, collapsible='none' branch), so a
    ResizeObserver sees every collapse/expand frame; a window resize listener
-   and a re-measure on every store sync cover the rest. RTL flips which side
-   the seam is measured from; styles.css picks the matching gradient
-   direction off html[dir]. */
+   covers the rest, and a tree observer ACQUIRES the rail (see
+   `watchRailMounts`). RTL flips which side the seam is measured from;
+   styles.css picks the matching gradient direction off html[dir]. */
 let railObserver: null | ResizeObserver = null
+let railMountObserver: null | MutationObserver = null
 let railTarget: Element | null = null
 let railTrackingOn = false
+let railEdge = -1
+
+/**
+ * Write only on a real change: a collapse drag and the boot's mutation
+ * batches otherwise rewrite a :root var — dirtying style for every reader of
+ * it — for a seam that never moved.
+ */
+const publishRailEdge = (edge: number): void => {
+  if (edge !== railEdge) {
+    railEdge = edge
+    document.documentElement.style.setProperty('--glass-rail-edge', `${edge}px`)
+  }
+}
 
 const measureRailEdge = (): void => {
   const root = document.documentElement
@@ -220,7 +234,7 @@ const measureRailEdge = (): void => {
     // No rail in this window (e.g. a pane-only layout): the seam sits at the
     // window edge and the whole field stays opaque — glass simply waits for
     // a rail to exist.
-    root.style.setProperty('--glass-rail-edge', '0px')
+    publishRailEdge(0)
 
     return
   }
@@ -229,24 +243,45 @@ const measureRailEdge = (): void => {
   const rtl = getComputedStyle(root).direction === 'rtl'
   const edge = rtl ? window.innerWidth - rect.left : rect.right
 
-  root.style.setProperty('--glass-rail-edge', `${Math.max(0, Math.round(edge))}px`)
+  publishRailEdge(Math.max(0, Math.round(edge)))
+}
+
+/**
+ * Acquire the rail structurally, not from a store sync.
+ *
+ * This module is imported before React paints, so on every cold launch the
+ * first resolved state lands while the rail does not exist yet. A launch that
+ * keeps its persisted appearance and its saved window bounds moves nothing
+ * afterwards, so no store emission and no resize ever re-measures — the seam
+ * sat at 0px for the whole session, i.e. an opaque content column and no
+ * glass rail. The rail also REMOUNTS on a layout reset, and its
+ * ResizeObserver sits on the detached node. So the tree itself is the
+ * trigger; the per-mutation gate is a connectedness read, which a streaming
+ * transcript pays nothing for.
+ */
+const watchRailMounts = (): void => {
+  if (typeof MutationObserver === 'undefined') {
+    return
+  }
+
+  if (!railMountObserver) {
+    railMountObserver = new MutationObserver(() => {
+      if (!railTarget || !railTarget.isConnected) {
+        measureRailEdge()
+      }
+    })
+  }
+
+  railMountObserver.observe(document.documentElement, { childList: true, subtree: true })
 }
 
 const startRailTracking = (): void => {
   if (railTrackingOn) {
-    // Already tracking: the ResizeObserver on the rail and the window resize
-    // listener own every geometry change from here. Re-measuring per store
-    // sync would force a layout read (getBoundingClientRect) right after the
+    // The ResizeObserver on the rail, the mount observer and the window
+    // resize listener own every change from here. Re-measuring per store sync
+    // would force a layout read (getBoundingClientRect) right after the
     // tint's style write, once per slider tick — write/read thrash on the
-    // drag's hot path for a seam that isn't moving. Two exceptions re-acquire:
-    // a rail we haven't FOUND yet (scope enabled before the sidebar mounted),
-    // and a rail that REMOUNTED (layout reset swaps the element) — the
-    // observer sits on the detached node and never fires again. isConnected
-    // is a flag read, so the settled hot path stays a single boolean check.
-    if (!railTarget || !railTarget.isConnected) {
-      measureRailEdge()
-    }
-
+    // drag's hot path for a seam that isn't moving.
     return
   }
 
@@ -257,6 +292,7 @@ const startRailTracking = (): void => {
   }
 
   window.addEventListener('resize', measureRailEdge)
+  watchRailMounts()
   measureRailEdge()
 }
 
@@ -266,12 +302,14 @@ const stopRailTracking = (): void => {
   }
 
   railTrackingOn = false
+  railMountObserver?.disconnect()
 
   if (railObserver && railTarget) {
     railObserver.unobserve(railTarget)
   }
 
   railTarget = null
+  railEdge = -1
   window.removeEventListener('resize', measureRailEdge)
   document.documentElement.style.removeProperty('--glass-rail-edge')
 }
